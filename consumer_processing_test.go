@@ -27,13 +27,23 @@ type fakeQueue struct {
 	deletes           []string
 	visibilityChanges []int
 	ctxErrAtCall      []error
+	timeLeftAtCall    []time.Duration
+}
+
+func (q *fakeQueue) record(ctx context.Context) {
+	q.ctxErrAtCall = append(q.ctxErrAtCall, ctx.Err())
+	left := time.Duration(-1)
+	if dl, ok := ctx.Deadline(); ok {
+		left = time.Until(dl)
+	}
+	q.timeLeftAtCall = append(q.timeLeftAtCall, left)
 }
 
 func (q *fakeQueue) ChangeVisibilityTimeout(ctx context.Context, receiptHandle string, timeout int) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.visibilityChanges = append(q.visibilityChanges, timeout)
-	q.ctxErrAtCall = append(q.ctxErrAtCall, ctx.Err())
+	q.record(ctx)
 	return nil
 }
 
@@ -41,7 +51,7 @@ func (q *fakeQueue) DeleteMessage(ctx context.Context, receiptHandle string) err
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.deletes = append(q.deletes, receiptHandle)
-	q.ctxErrAtCall = append(q.ctxErrAtCall, ctx.Err())
+	q.record(ctx)
 	return nil
 }
 
@@ -378,5 +388,23 @@ func TestProcessing_OnError_PanicReportedHeldLockNot(t *testing.T) {
 	e.deliver(context.Background(), m)
 	if len(reported) != 0 {
 		t.Fatalf("held lock must not be reported as an error, got %v", reported)
+	}
+}
+
+// A slow onError callback must not use up the time of the delete that follows it.
+func TestProcessing_SlowOnError_DeleteGetsFullAckTime(t *testing.T) {
+	e := newTestEnv(t, func(ctx context.Context, p map[string]any) error {
+		return NewValidationError("bad payload", nil)
+	})
+	e.opts.onError = func(error) { time.Sleep(300 * time.Millisecond) }
+	m, _ := testMessage(t, "r1")
+
+	e.deliver(context.Background(), m)
+
+	if len(e.queue.deletes) != 1 {
+		t.Fatalf("want delete after validation error, got %v", e.queue.deletes)
+	}
+	if left := e.queue.timeLeftAtCall[0]; left < ackTimeout-200*time.Millisecond {
+		t.Fatalf("delete started with %v of its %v window left; the callback used it up", left, ackTimeout)
 	}
 }

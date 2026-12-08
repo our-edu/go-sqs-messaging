@@ -143,10 +143,10 @@ const (
 	heldRetryFallback = 5 * time.Second
 	// maxVisibilityTimeout is the SQS upper bound for a visibility timeout.
 	maxVisibilityTimeout = 12 * time.Hour
-	// ackTimeout bounds the delete / visibility calls made after a message was
+	// ackTimeout bounds each delete / visibility call made after a message was
 	// handled. They run on a context that is not cancelled with the consumer,
 	// so a message finished during shutdown is still acknowledged.
-	ackTimeout = 5 * time.Second
+	ackTimeout = 10 * time.Second
 )
 
 // idempotencyStore is the part of the idempotency storage the consumer uses.
@@ -430,26 +430,38 @@ func visibilitySeconds(d time.Duration) int {
 	return secs
 }
 
-// ackContext returns a context for the calls that acknowledge a handled
+// ackContext returns a context for one call that acknowledges a handled
 // message. It is not cancelled with ctx, so a message that finished while the
 // consumer is shutting down is still deleted instead of being redelivered.
+// It is created right before the call, so slow callbacks do not use it up.
 func ackContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), ackTimeout)
+}
+
+// ackDelete deletes a handled message on its own ack context.
+func ackDelete(ctx context.Context, q queueOps, receiptHandle string) error {
+	actx, cancel := ackContext(ctx)
+	defer cancel()
+	return q.DeleteMessage(actx, receiptHandle)
+}
+
+// ackChangeVisibility changes a handled message's visibility on its own ack context.
+func ackChangeVisibility(ctx context.Context, q queueOps, receiptHandle string, seconds int) error {
+	actx, cancel := ackContext(ctx)
+	defer cancel()
+	return q.ChangeVisibilityTimeout(actx, receiptHandle, seconds)
 }
 
 func (c *Client) handleProcessResult(ctx context.Context, q queueOps, msg contracts.Message, err error, stats *consumerStats, opts *consumerOptions) {
 	receiptHandle := msg.ReceiptHandle
 	messageID := msg.MessageID
 
-	actx, cancel := ackContext(ctx)
-	defer cancel()
-
 	if err == nil {
 		stats.mu.Lock()
 		stats.success++
 		stats.mu.Unlock()
 		// Delete successful message
-		if deleteErr := q.DeleteMessage(actx, receiptHandle); deleteErr != nil {
+		if deleteErr := ackDelete(ctx, q, receiptHandle); deleteErr != nil {
 			c.logger.Error().
 				Str("message_id", messageID).
 				Err(deleteErr).
@@ -463,7 +475,7 @@ func (c *Client) handleProcessResult(ctx context.Context, q queueOps, msg contra
 	var later *retryLaterError
 	if errors.As(err, &later) {
 		seconds := visibilitySeconds(later.retryAfter)
-		if visErr := q.ChangeVisibilityTimeout(actx, receiptHandle, seconds); visErr != nil {
+		if visErr := ackChangeVisibility(ctx, q, receiptHandle, seconds); visErr != nil {
 			c.logger.Warn().
 				Str("message_id", messageID).
 				Int("retry_after_seconds", seconds).
@@ -489,7 +501,7 @@ func (c *Client) handleProcessResult(ctx context.Context, q queueOps, msg contra
 		}
 
 		// Delete message and handle any deletion errors
-		if deleteErr := q.DeleteMessage(actx, receiptHandle); deleteErr != nil {
+		if deleteErr := ackDelete(ctx, q, receiptHandle); deleteErr != nil {
 			c.logger.Error().
 				Str("message_id", messageID).
 				Err(deleteErr).
@@ -532,7 +544,7 @@ func (c *Client) handleProcessResult(ctx context.Context, q queueOps, msg contra
 		}
 
 		// Delete message and handle any deletion errors
-		if deleteErr := q.DeleteMessage(actx, receiptHandle); deleteErr != nil {
+		if deleteErr := ackDelete(ctx, q, receiptHandle); deleteErr != nil {
 			c.logger.Error().
 				Str("message_id", messageID).
 				Err(deleteErr).
