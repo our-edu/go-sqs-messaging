@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -207,5 +208,65 @@ func TestIdempotencyStore_MarkProcessing_Concurrent(t *testing.T) {
 	}
 	if failures != 9 {
 		t.Errorf("expected exactly 9 failed MarkProcessing calls, got %d", failures)
+	}
+}
+
+// ----- Held lock, TTL, cleanup on cancelled context -----
+
+func TestIdempotencyStore_MarkProcessing_HeldReturnsSentinel(t *testing.T) {
+	_, _, store := newIdempotencyStore(t)
+	ctx := context.Background()
+	if err := store.MarkProcessing(ctx, "k"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkProcessing(ctx, "k"); !errors.Is(err, ErrAlreadyProcessing) {
+		t.Fatalf("want ErrAlreadyProcessing, got %v", err)
+	}
+}
+
+func TestIdempotencyStore_MarkProcessing_RedisDown_IsNotSentinel(t *testing.T) {
+	mr, _, store := newIdempotencyStore(t)
+	mr.Close()
+	err := store.MarkProcessing(context.Background(), "k")
+	if err == nil || errors.Is(err, ErrAlreadyProcessing) {
+		t.Fatalf("want a storage error that is not ErrAlreadyProcessing, got %v", err)
+	}
+}
+
+func TestIdempotencyStore_ProcessingTTL(t *testing.T) {
+	mr, _, store := newIdempotencyStore(t)
+	ctx := context.Background()
+
+	if ttl, err := store.ProcessingTTL(ctx, "missing"); err != nil || ttl != 0 {
+		t.Fatalf("missing key: ttl=%v err=%v, want 0", ttl, err)
+	}
+	if err := store.MarkProcessing(ctx, "k"); err != nil {
+		t.Fatal(err)
+	}
+	mr.FastForward(2 * time.Minute)
+	ttl, err := store.ProcessingTTL(ctx, "k")
+	if err != nil || ttl != processingTTL-2*time.Minute {
+		t.Fatalf("ttl=%v err=%v, want %v", ttl, err, processingTTL-2*time.Minute)
+	}
+	if err := mr.Set(keyProcessing+"noexp", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if ttl, err := store.ProcessingTTL(ctx, "noexp"); err != nil || ttl >= 0 {
+		t.Fatalf("no expiry: ttl=%v err=%v, want negative", ttl, err)
+	}
+}
+
+func TestIdempotencyStore_ClearProcessing_CancelledContext(t *testing.T) {
+	mr, _, store := newIdempotencyStore(t)
+	if err := store.MarkProcessing(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := store.ClearProcessing(ctx, "k"); err != nil {
+		t.Fatalf("ClearProcessing on cancelled context: %v", err)
+	}
+	if mr.Exists(keyProcessing + "k") {
+		t.Fatal("lock not released when the caller's context was cancelled")
 	}
 }
