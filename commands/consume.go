@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -211,10 +212,23 @@ func processMessage(
 
 	// Mark as processing
 	if err := store.MarkProcessing(ctx, idempotencyKey); err != nil {
+		if !errors.Is(err, storage.ErrAlreadyProcessing) {
+			return TransientError{msg: "failed to take processing lock", err: err}
+		}
+		// Another consumer holds the lock (possibly one that died mid-message).
+		// Keep the message and retry it after the lock is gone; never delete it here.
+		retryAfter := 5 * time.Second
+		if ttl, ttlErr := store.ProcessingTTL(ctx, idempotencyKey); ttlErr == nil && ttl > 0 {
+			retryAfter = ttl + time.Second
+		}
+		if visErr := consumer.ChangeVisibilityTimeout(ctx, msg.ReceiptHandle, int((retryAfter+time.Second-1)/time.Second)); visErr != nil {
+			logger.Warn().Err(visErr).Msg("Failed to delay message held by another consumer")
+		}
 		logger.Info().
 			Str("idempotency_key", idempotencyKey).
-			Msg("Message is being processed by another consumer")
-		return nil // Not an error, just skip
+			Dur("retry_after", retryAfter).
+			Msg("Message is being processed by another consumer, retrying later")
+		return TransientError{msg: "message is being processed by another consumer"}
 	}
 	defer store.ClearProcessing(ctx, idempotencyKey)
 
@@ -229,9 +243,11 @@ func processMessage(
 		return PermanentError{msg: fmt.Sprintf("no handler registered for event type: %s", eventType)}
 	}
 
-	// Execute handler
+	// Execute handler (a panic is recovered and the message kept for retry)
 	startTime := time.Now()
-	if err := handler(ctx, env.Payload); err != nil {
+	if panicked, err := runHandlerRecovered(ctx, handler, env.Payload, logger); panicked {
+		return TransientError{msg: "handler panicked", err: err}
+	} else if err != nil {
 		// Classify the error
 		if isTransientError(err) {
 			return TransientError{msg: "handler failed", err: err}
@@ -254,6 +270,20 @@ func processMessage(
 		Msg("Message processed successfully")
 
 	return nil
+}
+
+// runHandlerRecovered calls the handler and turns a panic into an error.
+func runHandlerRecovered(ctx context.Context, handler contracts.EventHandler, payload map[string]any, logger zerolog.Logger) (panicked bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error().
+				Interface("panic", r).
+				Str("stack", string(debug.Stack())).
+				Msg("Handler panicked, message kept for retry")
+			panicked, err = true, fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return false, handler(ctx, payload)
 }
 
 func isTransientError(err error) bool {

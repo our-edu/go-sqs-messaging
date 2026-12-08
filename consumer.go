@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/our-edu/go-sqs-messaging/internal/contracts"
+	"github.com/our-edu/go-sqs-messaging/internal/storage"
 	"github.com/our-edu/go-sqs-messaging/pkg/envelope"
 )
 
@@ -112,29 +114,7 @@ func (c *Client) runConsumerLoop(ctx context.Context, queueName string, opts *co
 			go func(m contracts.Message) {
 				defer wg.Done()
 				defer func() { <-sem }()
-
-				stats.mu.Lock()
-				stats.totalProcessed++
-				stats.mu.Unlock()
-
-				pubMsg := Message{
-					MessageID:     m.MessageID,
-					ReceiptHandle: m.ReceiptHandle,
-					Body:          m.Body,
-					Attributes:    m.Attributes,
-				}
-
-				if opts.onMessageStart != nil {
-					opts.onMessageStart(pubMsg)
-				}
-
-				processErr := c.processMessage(ctx, m, opts, &stats, queueName)
-
-				if opts.onMessageEnd != nil {
-					opts.onMessageEnd(pubMsg, processErr)
-				}
-
-				c.handleProcessResult(ctx, m, processErr, &stats, opts)
+				c.handleOne(ctx, m, opts, c.consumer, &stats, queueName, queueName)
 			}(msg)
 		}
 
@@ -155,11 +135,116 @@ type consumerStats struct {
 	permanentErrors  int
 }
 
-func (c *Client) processMessage(ctx context.Context, msg contracts.Message, opts *consumerOptions, stats *consumerStats, queueName string) error {
-	return c.processInternalMessage(ctx, msg, opts, queueName)
+const (
+	// heldRetryPadding is added to the remaining lifetime of another consumer's
+	// processing lock before the message is retried.
+	heldRetryPadding = time.Second
+	// heldRetryFallback is used when the remaining lock lifetime is unknown.
+	heldRetryFallback = 5 * time.Second
+	// maxVisibilityTimeout is the SQS upper bound for a visibility timeout.
+	maxVisibilityTimeout = 12 * time.Hour
+	// ackTimeout bounds each delete / visibility call made after a message was
+	// handled. They run on a context that is not cancelled with the consumer,
+	// so a message finished during shutdown is still acknowledged.
+	ackTimeout = 10 * time.Second
+)
+
+// idempotencyStore is the part of the idempotency storage the consumer uses.
+type idempotencyStore interface {
+	IsProcessed(ctx context.Context, idempotencyKey string) (bool, error)
+	MarkProcessing(ctx context.Context, idempotencyKey string) error
+	ProcessingTTL(ctx context.Context, idempotencyKey string) (time.Duration, error)
+	MarkProcessed(ctx context.Context, idempotencyKey, eventType, service string) error
+	ClearProcessing(ctx context.Context, idempotencyKey string) error
+	Cleanup(ctx context.Context, olderThanDays int) (int64, error)
 }
 
-func (c *Client) processInternalMessage(ctx context.Context, msg contracts.Message, opts *consumerOptions, queueName string) error {
+// queueOps are the per-message SQS calls of the processing path.
+// The single-queue consumer uses the SQS driver consumer; the multi-queue
+// consumer uses urlQueueOps for its own queue URL.
+type queueOps interface {
+	ChangeVisibilityTimeout(ctx context.Context, receiptHandle string, timeout int) error
+	DeleteMessage(ctx context.Context, receiptHandle string) error
+}
+
+// urlQueueOps performs the per-message SQS calls against a fixed queue URL.
+type urlQueueOps struct {
+	c   *Client
+	url string
+}
+
+func (q urlQueueOps) ChangeVisibilityTimeout(ctx context.Context, receiptHandle string, timeout int) error {
+	return q.c.changeVisibilityTimeoutWithURL(ctx, q.url, receiptHandle, timeout)
+}
+
+func (q urlQueueOps) DeleteMessage(ctx context.Context, receiptHandle string) error {
+	return q.c.deleteMessageWithURL(ctx, q.url, receiptHandle)
+}
+
+// retryLaterError is the cause of the TransientError returned when another
+// consumer holds the processing lock of a message. The message is not deleted;
+// it becomes visible again after retryAfter.
+type retryLaterError struct {
+	retryAfter time.Duration
+}
+
+func (e *retryLaterError) Error() string {
+	return fmt.Sprintf("processing lock held, retry in %s", e.retryAfter)
+}
+
+func (e *retryLaterError) Unwrap() error {
+	return ErrMessageInProgress
+}
+
+// handlerOutcome is what the handler goroutine reports back.
+type handlerOutcome struct {
+	err      error
+	panicked bool
+}
+
+// handleOne runs one received message through processing and acknowledgement.
+// metricsQueue labels metrics; ctxQueue is what the handler sees as the queue name.
+func (c *Client) handleOne(ctx context.Context, m contracts.Message, opts *consumerOptions, q queueOps, stats *consumerStats, metricsQueue, ctxQueue string) {
+	// Safety net for panics outside the handler (e.g. user callbacks).
+	// The message is not deleted, so it is retried after its visibility timeout.
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error().
+				Str("message_id", m.MessageID).
+				Interface("panic", r).
+				Str("stack", string(debug.Stack())).
+				Msg("Panic while handling message, message kept for retry")
+		}
+	}()
+
+	stats.mu.Lock()
+	stats.totalProcessed++
+	stats.mu.Unlock()
+
+	pubMsg := Message{
+		MessageID:     m.MessageID,
+		ReceiptHandle: m.ReceiptHandle,
+		Body:          m.Body,
+		Attributes:    m.Attributes,
+	}
+
+	if opts.onMessageStart != nil {
+		opts.onMessageStart(pubMsg)
+	}
+
+	processErr := c.processMessage(ctx, m, opts, q, metricsQueue, ctxQueue)
+
+	if opts.onMessageEnd != nil {
+		opts.onMessageEnd(pubMsg, processErr)
+	}
+
+	c.handleProcessResult(ctx, q, m, processErr, stats, opts)
+}
+
+// processMessage parses, de-duplicates and handles one message.
+// A nil result means the message may be deleted: it was handled now or it had
+// already been processed before.
+func (c *Client) processMessage(ctx context.Context, msg contracts.Message, opts *consumerOptions, q queueOps, metricsQueue, ctxQueue string) error {
 	body := msg.Body
 	receiptHandle := msg.ReceiptHandle
 
@@ -198,17 +283,29 @@ func (c *Client) processInternalMessage(ctx context.Context, msg contracts.Messa
 
 		// Mark as processing
 		if err := c.idempotencyStore.MarkProcessing(ctx, idempotencyKey); err != nil {
+			if !errors.Is(err, storage.ErrAlreadyProcessing) {
+				return NewTransientError("failed to take processing lock", err)
+			}
+			// Someone else holds the lock: a live consumer working on a duplicate,
+			// or a consumer that died mid-message and left the lock behind. Either
+			// way the message is kept and retried once the lock is gone; the retry
+			// then sees "already processed" (deleted) or takes the lock itself.
+			retryAfter := c.heldLockRetryDelay(ctx, idempotencyKey)
 			c.logger.Info().
+				Str("event_type", eventType).
 				Str("idempotency_key", idempotencyKey).
-				Msg("Message is being processed by another consumer")
-			return nil // Not an error, just skip
+				Str("message_id", msg.MessageID).
+				Dur("retry_after", retryAfter).
+				Msg("Message is being processed by another consumer, retrying later")
+			return NewTransientError("message is being processed by another consumer", &retryLaterError{retryAfter: retryAfter})
 		}
+		// ClearProcessing runs on a context that is not cancelled with ctx.
 		defer c.idempotencyStore.ClearProcessing(ctx, idempotencyKey)
 	}
 
 	// Change visibility timeout based on event type configuration (before processing starts)
 	if timeout, exists := c.config.GetEventTimeout(eventType); exists {
-		if err := c.consumer.ChangeVisibilityTimeout(ctx, receiptHandle, timeout); err != nil {
+		if err := q.ChangeVisibilityTimeout(ctx, receiptHandle, timeout); err != nil {
 			c.logger.Warn().
 				Str("event_type", eventType).
 				Int("timeout", timeout).
@@ -222,7 +319,7 @@ func (c *Client) processInternalMessage(ctx context.Context, msg contracts.Messa
 		}
 	} else if c.config.IsLongRunningEvent(eventType) {
 		// Fallback to legacy long-running events (5 minutes)
-		c.consumer.ChangeVisibilityTimeout(ctx, receiptHandle, 300)
+		q.ChangeVisibilityTimeout(ctx, receiptHandle, 300)
 	}
 
 	// Get handler
@@ -236,7 +333,7 @@ func (c *Client) processInternalMessage(ctx context.Context, msg contracts.Messa
 	handlerCtx = context.WithValue(handlerCtx, ContextKeyEventType, eventType)
 	handlerCtx = context.WithValue(handlerCtx, ContextKeyTraceID, env.GetTraceID())
 	handlerCtx = context.WithValue(handlerCtx, ContextKeyMessageID, msg.MessageID)
-	handlerCtx = context.WithValue(handlerCtx, ContextKeyQueueName, queueName)
+	handlerCtx = context.WithValue(handlerCtx, ContextKeyQueueName, ctxQueue)
 
 	// Apply handler timeout if configured
 	if opts.handlerTimeout > 0 {
@@ -245,21 +342,37 @@ func (c *Client) processInternalMessage(ctx context.Context, msg contracts.Messa
 		defer cancel()
 	}
 
-	// Execute handler
+	// Execute handler. A panic in the handler is recovered here: it would
+	// otherwise kill the whole process (HTTP server and every other worker).
 	startTime := time.Now()
-	handlerErr := make(chan error, 1)
+	outcome := make(chan handlerOutcome, 1)
 	go func() {
-		handlerErr <- handler(handlerCtx, env.Payload)
+		defer func() {
+			if r := recover(); r != nil {
+				c.logger.Error().
+					Str("event_type", eventType).
+					Str("idempotency_key", idempotencyKey).
+					Str("message_id", msg.MessageID).
+					Interface("panic", r).
+					Str("stack", string(debug.Stack())).
+					Msg("Handler panicked, message kept for retry")
+				outcome <- handlerOutcome{err: fmt.Errorf("panic: %v", r), panicked: true}
+			}
+		}()
+		outcome <- handlerOutcome{err: handler(handlerCtx, env.Payload)}
 	}()
 
 	select {
-	case err := <-handlerErr:
-		if err != nil {
+	case out := <-outcome:
+		if out.panicked {
+			return NewTransientError("handler panicked", out.err)
+		}
+		if out.err != nil {
 			// Classify the error
-			if isTransientErr(err) {
-				return NewTransientError("handler failed", err)
+			if isTransientErr(out.err) {
+				return NewTransientError("handler failed", out.err)
 			}
-			return NewPermanentError("handler failed", err)
+			return NewPermanentError("handler failed", out.err)
 		}
 	case <-handlerCtx.Done():
 		c.logger.Error().
@@ -273,10 +386,10 @@ func (c *Client) processInternalMessage(ctx context.Context, msg contracts.Messa
 	duration := time.Since(startTime)
 
 	// Record metrics using unified provider
-	c.metricsProvider.ObserveProcessingDuration(ctx, queueName, eventType, float64(duration.Milliseconds()))
-	c.metricsProvider.IncMessagesSuccess(ctx, queueName, eventType)
+	c.metricsProvider.ObserveProcessingDuration(ctx, metricsQueue, eventType, float64(duration.Milliseconds()))
+	c.metricsProvider.IncMessagesSuccess(ctx, metricsQueue, eventType)
 
-	// Mark as processed
+	// Mark as processed (runs on a context that is not cancelled with ctx)
 	if c.idempotencyStore != nil {
 		if err := c.idempotencyStore.MarkProcessed(ctx, idempotencyKey, eventType, env.Service); err != nil {
 			c.logger.Warn().
@@ -294,7 +407,52 @@ func (c *Client) processInternalMessage(ctx context.Context, msg contracts.Messa
 	return nil
 }
 
-func (c *Client) handleProcessResult(ctx context.Context, msg contracts.Message, err error, stats *consumerStats, opts *consumerOptions) {
+// heldLockRetryDelay returns how long to wait before retrying a message whose
+// processing lock is held by another consumer: the lock's remaining lifetime
+// plus a small padding, or a short fallback when that is unknown.
+func (c *Client) heldLockRetryDelay(ctx context.Context, idempotencyKey string) time.Duration {
+	ttl, err := c.idempotencyStore.ProcessingTTL(ctx, idempotencyKey)
+	if err != nil || ttl <= 0 {
+		return heldRetryFallback
+	}
+	return ttl + heldRetryPadding
+}
+
+// visibilitySeconds converts a delay to a valid SQS visibility timeout in seconds.
+func visibilitySeconds(d time.Duration) int {
+	if d > maxVisibilityTimeout {
+		d = maxVisibilityTimeout
+	}
+	secs := int((d + time.Second - 1) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
+}
+
+// ackContext returns a context for one call that acknowledges a handled
+// message. It is not cancelled with ctx, so a message that finished while the
+// consumer is shutting down is still deleted instead of being redelivered.
+// It is created right before the call, so slow callbacks do not use it up.
+func ackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), ackTimeout)
+}
+
+// ackDelete deletes a handled message on its own ack context.
+func ackDelete(ctx context.Context, q queueOps, receiptHandle string) error {
+	actx, cancel := ackContext(ctx)
+	defer cancel()
+	return q.DeleteMessage(actx, receiptHandle)
+}
+
+// ackChangeVisibility changes a handled message's visibility on its own ack context.
+func ackChangeVisibility(ctx context.Context, q queueOps, receiptHandle string, seconds int) error {
+	actx, cancel := ackContext(ctx)
+	defer cancel()
+	return q.ChangeVisibilityTimeout(actx, receiptHandle, seconds)
+}
+
+func (c *Client) handleProcessResult(ctx context.Context, q queueOps, msg contracts.Message, err error, stats *consumerStats, opts *consumerOptions) {
 	receiptHandle := msg.ReceiptHandle
 	messageID := msg.MessageID
 
@@ -303,11 +461,26 @@ func (c *Client) handleProcessResult(ctx context.Context, msg contracts.Message,
 		stats.success++
 		stats.mu.Unlock()
 		// Delete successful message
-		if deleteErr := c.consumer.DeleteMessage(ctx, receiptHandle); deleteErr != nil {
+		if deleteErr := ackDelete(ctx, q, receiptHandle); deleteErr != nil {
 			c.logger.Error().
 				Str("message_id", messageID).
 				Err(deleteErr).
 				Msg("Failed to delete message")
+		}
+		return
+	}
+
+	// Processing lock held elsewhere: keep the message, retry after the lock is gone.
+	// Not a failure, so onError is not called.
+	var later *retryLaterError
+	if errors.As(err, &later) {
+		seconds := visibilitySeconds(later.retryAfter)
+		if visErr := ackChangeVisibility(ctx, q, receiptHandle, seconds); visErr != nil {
+			c.logger.Warn().
+				Str("message_id", messageID).
+				Int("retry_after_seconds", seconds).
+				Err(visErr).
+				Msg("Failed to delay message, it will be retried after its current visibility timeout")
 		}
 		return
 	}
@@ -328,7 +501,7 @@ func (c *Client) handleProcessResult(ctx context.Context, msg contracts.Message,
 		}
 
 		// Delete message and handle any deletion errors
-		if deleteErr := c.consumer.DeleteMessage(ctx, receiptHandle); deleteErr != nil {
+		if deleteErr := ackDelete(ctx, q, receiptHandle); deleteErr != nil {
 			c.logger.Error().
 				Str("message_id", messageID).
 				Err(deleteErr).
@@ -371,7 +544,7 @@ func (c *Client) handleProcessResult(ctx context.Context, msg contracts.Message,
 		}
 
 		// Delete message and handle any deletion errors
-		if deleteErr := c.consumer.DeleteMessage(ctx, receiptHandle); deleteErr != nil {
+		if deleteErr := ackDelete(ctx, q, receiptHandle); deleteErr != nil {
 			c.logger.Error().
 				Str("message_id", messageID).
 				Err(deleteErr).
@@ -662,32 +835,12 @@ func (c *Client) runSingleQueueConsumer(ctx context.Context, qc *queueConsumer, 
 			wg.Add(1)
 			sem <- struct{}{}
 
+			q := urlQueueOps{c: c, url: qc.queueURL}
 			go func(m contracts.Message) {
 				defer wg.Done()
 				defer func() { <-sem }()
-
-				stats.mu.Lock()
-				stats.totalProcessed++
-				stats.mu.Unlock()
-
-				pubMsg := Message{
-					MessageID:     m.MessageID,
-					ReceiptHandle: m.ReceiptHandle,
-					Body:          m.Body,
-					Attributes:    m.Attributes,
-				}
-
-				if opts.onMessageStart != nil {
-					opts.onMessageStart(pubMsg)
-				}
-
-				processErr := c.processMessageWithURL(ctx, qc.queueURL, m, opts)
-
-				if opts.onMessageEnd != nil {
-					opts.onMessageEnd(pubMsg, processErr)
-				}
-
-				c.handleProcessResultWithURL(ctx, qc.queueURL, m, processErr, &stats, opts)
+				// Metrics and the handler's queue name use the queue URL here (unchanged behaviour).
+				c.handleOne(ctx, m, opts, q, &stats, q.url, q.url)
 			}(msg)
 		}
 
@@ -728,244 +881,6 @@ func (c *Client) receiveMessagesFromURL(ctx context.Context, queueURL string, ma
 	}
 
 	return messages, nil
-}
-
-// processMessageWithURL processes a message and uses a specific queue URL for operations
-func (c *Client) processMessageWithURL(ctx context.Context, queueURL string, msg contracts.Message, opts *consumerOptions) error {
-	body := msg.Body
-	receiptHandle := msg.ReceiptHandle
-
-	// Parse envelope
-	env, err := envelope.ParseEnvelopeFromMessage(body)
-	if err != nil {
-		return NewValidationError("invalid envelope", err)
-	}
-
-	// Validate envelope
-	if err := env.Validate(); err != nil {
-		return NewValidationError("envelope validation failed", err)
-	}
-
-	eventType := env.GetEventType()
-	idempotencyKey := env.GetIdempotencyKey()
-
-	c.logger.Debug().
-		Str("event_type", eventType).
-		Str("idempotency_key", idempotencyKey).
-		Str("trace_id", env.GetTraceID()).
-		Msg("Processing message")
-
-	// Check idempotency if store is configured
-	if c.idempotencyStore != nil {
-		processed, err := c.idempotencyStore.IsProcessed(ctx, idempotencyKey)
-		if err != nil {
-			return NewTransientError("idempotency check failed", err)
-		}
-		if processed {
-			c.logger.Info().
-				Str("idempotency_key", idempotencyKey).
-				Msg("Message already processed, skipping")
-			return nil
-		}
-
-		// Mark as processing
-		if err := c.idempotencyStore.MarkProcessing(ctx, idempotencyKey); err != nil {
-			c.logger.Info().
-				Str("idempotency_key", idempotencyKey).
-				Msg("Message is being processed by another consumer")
-			return nil // Not an error, just skip
-		}
-		defer c.idempotencyStore.ClearProcessing(ctx, idempotencyKey)
-	}
-
-	// Change visibility timeout based on event type configuration (before processing starts)
-	if timeout, exists := c.config.GetEventTimeout(eventType); exists {
-		if err := c.changeVisibilityTimeoutWithURL(ctx, queueURL, receiptHandle, timeout); err != nil {
-			c.logger.Warn().
-				Str("event_type", eventType).
-				Int("timeout", timeout).
-				Err(err).
-				Msg("Failed to change visibility timeout for event")
-		} else {
-			c.logger.Debug().
-				Str("event_type", eventType).
-				Int("timeout", timeout).
-				Msg("Changed visibility timeout for event")
-		}
-	} else if c.config.IsLongRunningEvent(eventType) {
-		// Fallback to legacy long-running events (5 minutes)
-		c.changeVisibilityTimeoutWithURL(ctx, queueURL, receiptHandle, 300)
-	}
-
-	// Get handler
-	handler, ok := c.eventRegistry.GetHandler(eventType)
-	if !ok {
-		return NewPermanentError("no handler registered for event type: "+eventType, nil)
-	}
-
-	// Create context with message metadata
-	handlerCtx := context.WithValue(ctx, ContextKeySourceService, env.Service)
-	handlerCtx = context.WithValue(handlerCtx, ContextKeyEventType, eventType)
-	handlerCtx = context.WithValue(handlerCtx, ContextKeyTraceID, env.GetTraceID())
-	handlerCtx = context.WithValue(handlerCtx, ContextKeyMessageID, msg.MessageID)
-	handlerCtx = context.WithValue(handlerCtx, ContextKeyQueueName, queueURL)
-
-	// Apply handler timeout if configured
-	if opts.handlerTimeout > 0 {
-		var cancel context.CancelFunc
-		handlerCtx, cancel = context.WithTimeout(handlerCtx, opts.handlerTimeout)
-		defer cancel()
-	}
-
-	// Execute handler
-	startTime := time.Now()
-	handlerErr := make(chan error, 1)
-	go func() {
-		handlerErr <- handler(handlerCtx, env.Payload)
-	}()
-
-	select {
-	case err := <-handlerErr:
-		if err != nil {
-			// Classify the error
-			if isTransientErr(err) {
-				return NewTransientError("handler failed", err)
-			}
-			return NewPermanentError("handler failed", err)
-		}
-	case <-handlerCtx.Done():
-		c.logger.Error().
-			Str("event_type", eventType).
-			Str("idempotency_key", idempotencyKey).
-			Str("message_id", msg.MessageID).
-			Str("timeout_duration", opts.handlerTimeout.String()).
-			Msg("Handler timeout exceeded")
-		return NewTransientError("handler timeout exceeded", handlerCtx.Err())
-	}
-	duration := time.Since(startTime)
-
-	// Record metrics using unified provider
-	c.metricsProvider.ObserveProcessingDuration(ctx, queueURL, eventType, float64(duration.Milliseconds()))
-	c.metricsProvider.IncMessagesSuccess(ctx, queueURL, eventType)
-
-	// Mark as processed
-	if c.idempotencyStore != nil {
-		if err := c.idempotencyStore.MarkProcessed(ctx, idempotencyKey, eventType, env.Service); err != nil {
-			c.logger.Warn().
-				Str("idempotency_key", idempotencyKey).
-				Err(err).
-				Msg("Failed to mark as processed")
-		}
-	}
-
-	c.logger.Info().
-		Str("event_type", eventType).
-		Dur("duration", duration).
-		Msg("Message processed successfully")
-
-	return nil
-}
-
-// handleProcessResultWithURL handles the result of processing a message using a specific queue URL
-func (c *Client) handleProcessResultWithURL(ctx context.Context, queueURL string, msg contracts.Message, err error, stats *consumerStats, opts *consumerOptions) {
-	receiptHandle := msg.ReceiptHandle
-	messageID := msg.MessageID
-
-	if err == nil {
-		stats.mu.Lock()
-		stats.success++
-		stats.mu.Unlock()
-		// Delete successful message
-		if deleteErr := c.deleteMessageWithURL(ctx, queueURL, receiptHandle); deleteErr != nil {
-			c.logger.Error().
-				Str("message_id", messageID).
-				Err(deleteErr).
-				Msg("Failed to delete message")
-		}
-		return
-	}
-
-	switch ClassifyError(err) {
-	case ErrorTypeValidation:
-		stats.mu.Lock()
-		stats.validationErrors++
-		stats.mu.Unlock()
-		c.logger.Warn().
-			Str("message_id", messageID).
-			Err(err).
-			Msg("Validation error, deleting message")
-
-		// Call onError callback
-		if opts.onError != nil {
-			opts.onError(err)
-		}
-
-		// Delete message and handle any deletion errors
-		if deleteErr := c.deleteMessageWithURL(ctx, queueURL, receiptHandle); deleteErr != nil {
-			c.logger.Error().
-				Str("message_id", messageID).
-				Err(deleteErr).
-				Msg("Failed to delete message after validation error")
-			if opts.onError != nil {
-				opts.onError(deleteErr)
-			}
-		}
-		c.metricsProvider.IncValidationErrors(ctx, stats.queueName, "")
-
-	case ErrorTypeTransient:
-		stats.mu.Lock()
-		stats.transientErrors++
-		stats.mu.Unlock()
-		c.logger.Warn().
-			Str("message_id", messageID).
-			Err(err).
-			Msg("Transient error, leaving for retry")
-
-		// Call onError callback
-		if opts.onError != nil {
-			opts.onError(err)
-		}
-
-		// Don't delete - will be retried or sent to DLQ
-		c.metricsProvider.IncTransientErrors(ctx, stats.queueName, "")
-
-	case ErrorTypePermanent:
-		stats.mu.Lock()
-		stats.permanentErrors++
-		stats.mu.Unlock()
-		c.logger.Error().
-			Str("message_id", messageID).
-			Err(err).
-			Msg("Permanent error, deleting message")
-
-		// Call onError callback
-		if opts.onError != nil {
-			opts.onError(err)
-		}
-
-		// Delete message and handle any deletion errors
-		if deleteErr := c.deleteMessageWithURL(ctx, queueURL, receiptHandle); deleteErr != nil {
-			c.logger.Error().
-				Str("message_id", messageID).
-				Err(deleteErr).
-				Msg("Failed to delete message after permanent error")
-			if opts.onError != nil {
-				opts.onError(deleteErr)
-			}
-		}
-		c.metricsProvider.IncPermanentErrors(ctx, stats.queueName, "")
-
-	default:
-		c.logger.Error().
-			Str("message_id", messageID).
-			Err(err).
-			Msg("Unknown error")
-
-		// Call onError callback for unknown errors too
-		if opts.onError != nil {
-			opts.onError(err)
-		}
-	}
 }
 
 // deleteMessageWithURL deletes a message from a specific queue URL

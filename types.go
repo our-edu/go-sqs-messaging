@@ -166,6 +166,11 @@ var (
 	// ErrAlreadyProcessed is returned when a message has already been processed
 	ErrAlreadyProcessed = errors.New("sqsmessaging: message already processed")
 
+	// ErrMessageInProgress is the cause (via errors.Is) of the TransientError a
+	// consumer reports when another consumer holds the processing lock of a
+	// message. Such a message is not deleted: it is retried once the lock is gone.
+	ErrMessageInProgress = errors.New("sqsmessaging: message is being processed by another consumer")
+
 	// ErrBatchTooLarge is returned when batch size exceeds 10 messages
 	ErrBatchTooLarge = errors.New("sqsmessaging: batch size exceeds maximum of 10 messages")
 )

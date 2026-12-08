@@ -3,6 +3,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -19,7 +20,27 @@ const (
 	// TTL values
 	processingTTL = 5 * time.Minute    // Lock expires after 5 minutes
 	processedTTL  = 7 * 24 * time.Hour // Keep processed keys for 7 days
+
+	// bookkeepingTimeout bounds the Redis/database calls that record the outcome
+	// of a message. They run on a context that is not cancelled together with
+	// the consumer, so a shutdown that starts while a message is finishing does
+	// not leave a stale processing lock or a missing processed record behind.
+	bookkeepingTimeout = 5 * time.Second
 )
+
+// ErrAlreadyProcessing is returned by MarkProcessing when another consumer
+// holds the processing lock for the key. It is the only MarkProcessing error
+// that means "someone else has it"; any other error is a storage failure.
+var ErrAlreadyProcessing = errors.New("event is already being processed")
+
+// bookkeepingContext returns a context that keeps the values of ctx but is not
+// cancelled with it, bounded by bookkeepingTimeout.
+func bookkeepingContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
+}
 
 // ProcessedEvent represents a processed event record in the database
 type ProcessedEvent struct {
@@ -90,13 +111,36 @@ func (s *IdempotencyStore) MarkProcessing(ctx context.Context, idempotencyKey st
 		return fmt.Errorf("failed to set processing lock: %w", err)
 	}
 	if !set {
-		return fmt.Errorf("event is already being processed")
+		return ErrAlreadyProcessing
 	}
 	return nil
 }
 
-// MarkProcessed marks an event as successfully processed
+// ProcessingTTL returns how long the processing lock for the key will still be
+// held. It returns 0 when there is no lock and a negative duration when the
+// lock exists without an expiry.
+func (s *IdempotencyStore) ProcessingTTL(ctx context.Context, idempotencyKey string) (time.Duration, error) {
+	ttl, err := s.redis.PTTL(ctx, keyProcessing+idempotencyKey).Result()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read processing lock ttl: %w", err)
+	}
+	// go-redis passes Redis' -2 (no key) and -1 (no expiry) through as raw durations.
+	switch ttl {
+	case -2:
+		return 0, nil
+	case -1:
+		return -1, nil
+	}
+	return ttl, nil
+}
+
+// MarkProcessed marks an event as successfully processed.
+// It runs on a context that is not cancelled with ctx: the work is already
+// done, so the record must be written even if the consumer is shutting down.
 func (s *IdempotencyStore) MarkProcessed(ctx context.Context, idempotencyKey, eventType, service string) error {
+	ctx, cancel := bookkeepingContext(ctx)
+	defer cancel()
+
 	// Store in Redis
 	if err := s.redis.Set(ctx, keyProcessed+idempotencyKey, "1", processedTTL).Err(); err != nil {
 		s.logger.Warn().
@@ -126,8 +170,13 @@ func (s *IdempotencyStore) MarkProcessed(ctx context.Context, idempotencyKey, ev
 	return nil
 }
 
-// ClearProcessing removes the processing lock
+// ClearProcessing removes the processing lock.
+// It runs on a context that is not cancelled with ctx, so the lock is released
+// on failure and shutdown paths too; otherwise a redelivered message would find
+// a stale lock for up to the lock TTL.
 func (s *IdempotencyStore) ClearProcessing(ctx context.Context, idempotencyKey string) error {
+	ctx, cancel := bookkeepingContext(ctx)
+	defer cancel()
 	return s.redis.Del(ctx, keyProcessing+idempotencyKey).Err()
 }
 

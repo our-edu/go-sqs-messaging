@@ -82,7 +82,7 @@ type Client struct {
 	publisher        *sqsdriver.Publisher
 	consumer         *sqsdriver.Consumer
 	metricsProvider  metrics.Provider
-	idempotencyStore *storage.IdempotencyStore
+	idempotencyStore idempotencyStore
 	messagingService *messaging.Service
 	eventRegistry    *messaging.EventRegistry
 
@@ -231,8 +231,9 @@ func New(opts ...Option) (*Client, error) {
 
 	// Initialize idempotency store if DB is provided (Redis is already verified)
 	if client.db != nil {
-		client.idempotencyStore = storage.NewIdempotencyStore(client.redisClient, client.db, logger)
-		if err := client.idempotencyStore.AutoMigrate(); err != nil {
+		store := storage.NewIdempotencyStore(client.redisClient, client.db, logger)
+		client.idempotencyStore = store
+		if err := store.AutoMigrate(); err != nil {
 			logger.Warn().Err(err).Msg("Failed to auto-migrate idempotency table")
 		}
 	}
